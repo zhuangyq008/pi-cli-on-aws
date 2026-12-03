@@ -57,3 +57,13 @@ teardown() { teardown_sandbox; }
   [[ "$output" == *"--skills SET"* ]]
   [[ "$output" == *"--python MODE"* ]]
 }
+
+@test "install.sh 拒绝非法的 --fallback-models，且不写任何文件；--help 列出该参数" {
+  run bash "$REPO_ROOT/install.sh" --fallback-models 'a.b.c,x;id'
+  [ "$status" -ne 0 ]; [[ "$output" == *"非法的 --fallback-models"* ]]
+  run bash "$REPO_ROOT/install.sh" --fallback-models 'a.b.c,,d.e.f'
+  [ "$status" -ne 0 ]; [[ "$output" == *"非法的 --fallback-models"* ]]
+  [ -z "$(ls -A "$HOME")" ]
+  run bash "$REPO_ROOT/install.sh" --help
+  [[ "$output" == *"--fallback-models"* ]]
+}

@@ -10,6 +10,7 @@
 // 模式：confirm（默认）| readonly（拒绝所有需确认的操作）| off（完全关闭，不推荐）
 //       启动前 PI_AWS_OPS_GUARD 优先；否则读取 ~/.pi/agent/aws-ops-guard.mode（/aws-guard 写入，/reload 后保留）
 // 审计：每次需确认操作的决策写入 ~/.pi/agent/aws-ops-guard.log（JSON Lines）
+// 确认框：显示当前账号（来自 ops-assistant 扩展经事件总线广播的身份）与运维区域；"拒绝并说明"把用户意见回传给模型
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { isToolCallEventType } from "@earendil-works/pi-coding-agent";
 import { execFileSync } from "node:child_process";
@@ -20,6 +21,7 @@ import {
   analyzePresignedUrl, analyzeRunScript, assessBashCommand, awsConfigIssues, classifyMcpTool, decideBash,
   isCredentialPath, isProtectedPath, searchesCredentialTree, withoutAwsCredentials,
 } from "./classify.ts";
+import { parseAccountInfo, sanitizeFeedback, targetLines, type AccountInfo } from "./confirm.ts";
 import { isUnderWindowsDir } from "./paths.ts";
 import { redact } from "./redact.ts";
 
@@ -48,7 +50,17 @@ const PREVIEW_MAX_CHARS = 4000;
 const AUDIT_PREVIEW_CHARS = 500;
 const MAX_SCRIPT_BYTES = 1_000_000;
 const APPROVE = "执行一次";
+const REJECT_WITH_FEEDBACK = "拒绝并说明原因 / 修改意见";
 const REJECT = "拒绝";
+// 与 ops-assistant 约定的事件总线频道
+const IDENTITY_EVENT = "pi-bedrock:identity";
+const IDENTITY_REQUEST_EVENT = "pi-bedrock:identity-request";
+const GUARD_MODE_EVENT = "pi-bedrock:guard-mode";
+// 弹出确认框前，账号信息早于该时长时请求刷新，并最多等待 IDENTITY_WAIT_MS
+const IDENTITY_FRESH_MS = 10_000;
+const IDENTITY_WAIT_MS = 2_500;
+// 与 ops-assistant 相同的兜底：未设置区域时 AWS CLI / MCP 按安装器约定使用 us-east-1
+const OPS_REGION = process.env.PI_OPS_AWS_REGION ?? process.env.PI_SHELL_AWS_REGION ?? process.env.AWS_REGION ?? "us-east-1";
 
 const home = homedir();
 const agentDir = process.env.PI_CODING_AGENT_DIR ?? join(home, ".pi", "agent");
@@ -273,7 +285,7 @@ function inspect(toolName: string, input: Record<string, unknown>, cwd: string):
 
 let lastAuditError: string | undefined;
 
-function audit(tool: string, inspection: Inspection, decision: Decision): void {
+function audit(tool: string, inspection: Inspection, decision: Decision, extra: { account?: string; feedback?: string } = {}): void {
   const entry = {
     ts: new Date().toISOString(),
     decision,
@@ -282,6 +294,8 @@ function audit(tool: string, inspection: Inspection, decision: Decision): void {
     credentials: inspection.grantCredentials,
     preview: redact(inspection.preview.slice(0, AUDIT_PREVIEW_CHARS)),
     cwd: process.cwd(),
+    ...(extra.account ? { account: extra.account } : {}),
+    ...(extra.feedback ? { feedback: redact(extra.feedback.slice(0, AUDIT_PREVIEW_CHARS)) } : {}),
   };
   try {
     mkdirSync(dirname(auditFile), { recursive: true, mode: 0o700 });
@@ -295,6 +309,39 @@ function audit(tool: string, inspection: Inspection, decision: Decision): void {
 
 export default function awsOpsGuard(pi: ExtensionAPI): void {
   let mode: GuardMode = initialMode();
+  let accountInfo: AccountInfo | undefined;
+  let identityWaiters: Array<() => void> = [];
+
+  const offIdentity = pi.events.on(IDENTITY_EVENT, (data) => {
+    const parsed = parseAccountInfo(data);
+    if (parsed === null) accountInfo = undefined;
+    else if (parsed) accountInfo = parsed;
+    const waiters = identityWaiters;
+    identityWaiters = [];
+    for (const wake of waiters) wake();
+  });
+
+  // 确认框显示的账号必须接近实时：信息较旧时请求 ops-assistant 刷新，最多等待 IDENTITY_WAIT_MS
+  // （未安装 ops-assistant 时没有响应，等待超时后照常显示）
+  const freshAccountInfo = async (): Promise<AccountInfo | undefined> => {
+    const checkedAt = accountInfo?.checkedAt;
+    if (checkedAt !== undefined && Date.now() - checkedAt < IDENTITY_FRESH_MS) return accountInfo;
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(resolve, IDENTITY_WAIT_MS);
+      identityWaiters = [...identityWaiters, () => { clearTimeout(timer); resolve(); }];
+      pi.events.emit(IDENTITY_REQUEST_EVENT, { maxAgeMs: IDENTITY_FRESH_MS });
+    });
+    return accountInfo;
+  };
+  pi.on("session_start", async () => {
+    pi.events.emit(GUARD_MODE_EVENT, mode);
+  });
+  pi.on("session_shutdown", async () => {
+    offIdentity();
+    const waiters = identityWaiters;
+    identityWaiters = [];
+    for (const wake of waiters) wake();
+  });
 
   pi.on("tool_call", async (event, ctx) => {
     if (mode === "off") return undefined;
@@ -321,16 +368,29 @@ export default function awsOpsGuard(pi: ExtensionAPI): void {
       return { block: true, reason: `aws-ops-guard：非交互模式下不允许执行需要确认的操作（${summary}）。请在交互式 pi 会话中执行以便人工确认。` };
     }
     const credentialNote = inspection.grantCredentials ? "\n批准后，本条命令将使用当前 AWS 身份的凭证执行。" : "";
+    const target = await freshAccountInfo();
+    const account = target?.account;
     const choice = await ctx.ui.select(
-      `⚠️ 需要确认的操作\n\n${inspection.reasons.map((r) => `• ${r}`).join("\n")}\n工具：${event.toolName}${credentialNote}\n\n${truncate(inspection.preview)}\n\n是否执行？`,
-      [APPROVE, REJECT],
+      `⚠️ 需要确认的操作\n\n${inspection.reasons.map((r) => `• ${r}`).join("\n")}\n工具：${event.toolName}\n${targetLines(target, OPS_REGION, inspection.preview)}${credentialNote}\n\n${truncate(inspection.preview)}\n\n是否执行？`,
+      [APPROVE, REJECT_WITH_FEEDBACK, REJECT],
+      // pi >= 1.7：终端的程序状态（OSC 7501）把它显示为权限请求；旧版本忽略该选项
+      { blockedKind: "permission" },
     );
     if (choice === APPROVE) {
-      audit(event.toolName, inspection, "approved");
+      audit(event.toolName, inspection, "approved", { account });
       stripIfNeeded();
       return undefined;
     }
-    audit(event.toolName, inspection, "denied");
+    const feedback = choice === REJECT_WITH_FEEDBACK
+      ? sanitizeFeedback(await ctx.ui.input("拒绝原因 / 修改意见（将转告模型）：", "例如：阈值改为 90%，只通知 ops-alerts"))
+      : "";
+    audit(event.toolName, inspection, "denied", { account, feedback });
+    if (feedback) {
+      return {
+        block: true,
+        reason: `用户拒绝了该操作（${summary}），并给出意见：${feedback}\n请按用户意见调整方案后重新提出（调整后的写操作仍需确认）；不要换用其他工具或方式绕过。`,
+      };
+    }
     return { block: true, reason: `用户拒绝了该操作（${summary}）。不要换用其他工具或方式绕过，请向用户说明并询问下一步。` };
   });
 
@@ -340,6 +400,7 @@ export default function awsOpsGuard(pi: ExtensionAPI): void {
       const requested = String(args ?? "").trim().toLowerCase();
       if (requested === "confirm" || requested === "readonly") {
         mode = requested;
+        pi.events.emit(GUARD_MODE_EVENT, mode);
         try {
           writeFileSync(modeFile, `${mode}\n`, { mode: 0o600 });
         } catch (error: unknown) {

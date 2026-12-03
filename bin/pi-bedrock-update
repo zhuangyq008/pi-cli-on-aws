@@ -1,0 +1,282 @@
+#!/usr/bin/env bash
+# pi-cli-bedrock
+# pi-bedrock-update：更新本工具（安装器、护栏、ops-assistant、运维规则、skills）以及本工具固定的 pi 版本。
+#   1. 用 GitHub API 查询分支最新提交的 sha，下载【该 sha】的归档到受保护目录下新建的临时目录
+#      （不使用本地 git 克隆：它不在护栏保护范围内，工作区、hooks、.git/config、~/.gitconfig 都可能被篡改）
+#   2. 交互式终端中先显示将要安装的提交并确认（--yes 跳过）；非交互环境（如 agent 的 bash 工具）必须显式 --yes，
+#      且只能安装默认仓库的默认分支：--source 与仓库 / 分支覆盖只在交互式终端中可用并总是确认
+#      （同意由脚本自身强制，而不只依赖 aws-ops-guard 对命令文本的尽力而为识别）
+#   3. 用上次安装显式使用的选项（$PI_BEDROCK_HOME/install-args）运行新版本的 install.sh；
+#      命令行中的 install.sh 选项追加在后面（同名选项以后者为准）
+# pi 只会升级到新源码中固定并校验过完整性的版本（lib/common.sh 的 PI_VERSION）。
+# 用法: pi-bedrock-update [--check] [--yes] [--reset-args] [--forget OPT] [--source DIR] [install.sh 选项...]
+set -euo pipefail
+
+PI_BEDROCK_HOME="${PI_BEDROCK_HOME:-__PI_BEDROCK_HOME__}"
+DEFAULT_REPO_URL="https://github.com/zhuangyq008/pi-cli-on-aws"
+MAX_ARCHIVE_BYTES=$((50 * 1024 * 1024))
+
+usage() {
+  cat <<'EOF'
+用法: pi-bedrock-update [选项] [install.sh 选项...]
+
+  --check         只检查是否有更新（不下载源码、不修改任何文件）
+  --yes, -y       不询问，直接安装默认仓库的最新提交（非交互环境中必须给出）
+  --reset-args    不复用上次安装的选项（恢复默认值；可同时给出新的 install.sh 选项）
+  --forget OPT    从保存的选项中去掉 OPT（如 --forget --pi-version、--forget --no-mcp），可重复
+  --source DIR    使用本地源码目录（不下载；仅限交互式终端并总是确认；你需要自行确认该目录可信）
+  -h, --help      显示帮助
+
+示例:
+  pi-bedrock-update                        # 下载最新版本并按上次的选项更新
+  pi-bedrock-update --check                # 查看是否有新版本 / 新的 pi 版本
+  pi-bedrock-update --thinking high        # 更新并修改默认思考等级（之后的更新会沿用）
+  pi-bedrock-update --forget --pi-version  # 不再使用保存的 pi 版本，改用新源码固定的版本
+环境变量: PI_BEDROCK_REPO_URL（默认 https://github.com/zhuangyq008/pi-cli-on-aws）、PI_BEDROCK_REPO_BRANCH（默认 main）
+          （覆盖默认仓库 / 分支时仅限交互式终端并总是确认）
+EOF
+}
+
+if [ ! -f "$PI_BEDROCK_HOME/lib/config.sh" ]; then
+  echo "pi-bedrock-update: 未找到安装目录 ${PI_BEDROCK_HOME}，请重新运行 install.sh" >&2
+  exit 1
+fi
+# 先读 env 文件再加载 common.sh：否则 common.sh 的默认值会遮住 env 文件中的自定义路径（与 doctor / login 相同）
+# shellcheck source=../lib/config.sh
+. "$PI_BEDROCK_HOME/lib/config.sh"
+load_env_file "$PI_BEDROCK_HOME/env"
+# shellcheck source=../lib/common.sh
+. "$PI_BEDROCK_HOME/lib/common.sh"
+
+CHECK=0 RESET=0 YES=0 SOURCE=""
+FORGET=()
+PASSTHROUGH=()
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check) CHECK=1; shift ;;
+    --yes | -y) YES=1; shift ;;
+    --reset-args) RESET=1; shift ;;
+    --forget) FORGET+=("${2:?--forget 需要参数，如 --forget --pi-version}"); shift 2 ;;
+    --source) SOURCE="${2:?--source 需要参数}"; shift 2 ;;
+    -h | --help) usage; exit 0 ;;
+    *) PASSTHROUGH+=("$1"); shift ;;
+  esac
+done
+
+REPO_URL="${PI_BEDROCK_REPO_URL:-$DEFAULT_REPO_URL}"
+BRANCH="${PI_BEDROCK_REPO_BRANCH:-main}"
+[[ "$REPO_URL" =~ ^https://github\.com/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]] || die "非法的 PI_BEDROCK_REPO_URL: $REPO_URL（仅支持 https://github.com/<owner>/<repo>）"
+{ [[ "$BRANCH" =~ ^[A-Za-z0-9._/-]+$ ]] && [[ "$BRANCH" != *..* ]]; } || die "非法的 PI_BEDROCK_REPO_BRANCH: $BRANCH"
+REPO_PATH="${REPO_URL#https://github.com/}"
+CUSTOM_ORIGIN=0
+{ [ "$REPO_URL" = "$DEFAULT_REPO_URL" ] && [ "$BRANCH" = main ]; } || CUSTOM_ORIGIN=1
+
+interactive() { [ -t 0 ] && [ -t 2 ]; }
+
+# ask PROMPT：交互式确认，默认 Y；非交互时失败
+ask() {
+  local answer
+  interactive || return 1
+  read -r -p "$1 [Y/n] " answer || return 1
+  case "$answer" in "" | y | Y | yes | YES) return 0 ;; *) return 1 ;; esac
+}
+
+is_repo() { [ -f "$1/install.sh" ] && [ -f "$1/lib/common.sh" ] && grep -q 'pi-cli-bedrock' "$1/install.sh" 2>/dev/null; }
+# shellcheck disable=SC2016 # 匹配 lib/common.sh 中字面的 ${PI_VERSION:=x.y.z}
+pinned_pi_version() { sed -n 's/^: "${PI_VERSION:=\([0-9A-Za-z.-]*\)}".*/\1/p' | head -n1; }
+installed_pi_version() {
+  local pkg
+  for pkg in "$PI_BEDROCK_HOME/npm-global/lib/node_modules/@earendil-works/pi-coding-agent/package.json" \
+    "$PI_BEDROCK_HOME/npm-global/node_modules/@earendil-works/pi-coding-agent/package.json"; do
+    [ -f "$pkg" ] && { sed -n 's/^[[:space:]]*"version":[[:space:]]*"\([^"]*\)".*/\1/p' "$pkg" | head -n1; return 0; }
+  done
+  printf '未安装'
+}
+short() { printf '%s' "${1:0:7}"; }
+
+# 只允许 HTTPS（含重定向），限制大小
+_curl() { curl -fsSL --proto '=https' --proto-redir '=https' --tlsv1.2 --retry 2 --max-filesize "$MAX_ARCHIVE_BYTES" "$@"; }
+
+# 分支最新提交的 sha（40 位十六进制）；失败时输出空串（不终止脚本）
+latest_sha() {
+  local sha
+  sha="$(_curl -H 'Accept: application/vnd.github.sha' "https://api.github.com/repos/$REPO_PATH/commits/$BRANCH" 2>/dev/null || true)"
+  if [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$sha"; fi
+  return 0
+}
+
+remote_pinned_pi() {
+  { _curl "https://raw.githubusercontent.com/$REPO_PATH/$1/lib/common.sh" 2>/dev/null || true; } | pinned_pi_version
+}
+
+# ---- 选项 ------------------------------------------------------------------
+# 读取 install-args 到全局数组 SAVED_ARGS（在当前 shell 中读取，die 才能终止更新）：
+# 只接受安全字符（与 env 文件相同），非法内容拒绝更新而不是忽略
+SAVED_ARGS=()
+load_saved_args() {
+  local file="$PI_BEDROCK_HOME/install-args" line
+  [ -f "$file" ] || return 0
+  while IFS= read -r line || [ -n "$line" ]; do
+    [[ "$line" =~ ^[[:space:]]*(#|$) ]] && continue
+    _env_value_safe "$line" || die "$file 中有非法内容：${line}（可用 --reset-args 忽略）"
+    case "$line" in -h | --help) die "$file 中有非法选项：${line}（可用 --reset-args 忽略）" ;; esac
+    SAVED_ARGS+=("$line")
+  done <"$file"
+}
+
+# 从 SAVED_ARGS 中去掉 --forget 指定的选项（带值的选项连同其值一起去掉）
+forget_saved_args() {
+  local -a kept=()
+  local i=0 n=${#SAVED_ARGS[@]} arg f drop
+  while [ "$i" -lt "$n" ]; do
+    arg="${SAVED_ARGS[$i]}"
+    drop=0
+    for f in "${FORGET[@]}"; do [ "$arg" = "$f" ] && drop=1; done
+    i=$((i + 1))
+    if [ "$drop" = 1 ]; then
+      # 下一项不是选项则视为该选项的值
+      if [ "$i" -lt "$n" ] && [[ "${SAVED_ARGS[$i]}" != --* ]]; then i=$((i + 1)); fi
+      continue
+    fi
+    kept+=("$arg")
+  done
+  SAVED_ARGS=(${kept[@]+"${kept[@]}"})
+}
+
+saved_value() {
+  local key="$1" i
+  for ((i = 0; i < ${#SAVED_ARGS[@]}; i++)); do
+    if [ "${SAVED_ARGS[$i]}" = "$key" ]; then printf '%s' "${SAVED_ARGS[$((i + 1))]:-}"; fi
+  done
+  return 0
+}
+
+# ---- 检查 / 下载 -----------------------------------------------------------
+check_updates() {
+  local latest current="${PI_BEDROCK_SRC_REV:-}" pin
+  log_info "当前：本工具 $(if [ -n "$current" ]; then short "$current"; else printf '版本未知'; fi)，pi $(installed_pi_version)"
+  latest="$(latest_sha)"
+  if [ -z "$latest" ]; then
+    log_warn "无法查询 $REPO_URL 的 $BRANCH 分支（网络不通或触发 GitHub API 限流），请稍后重试"
+    return 0
+  fi
+  pin="$(remote_pinned_pi "$latest")"
+  if [ "$latest" = "$current" ]; then
+    log_info "本工具已是最新（$(short "$latest")）"
+  elif [ -n "$current" ]; then
+    log_info "有新版本 $(short "$current") → $(short "$latest")：$REPO_URL/compare/$current...$latest"
+  else
+    log_info "最新版本 $(short "$latest")：$REPO_URL/commit/$latest"
+  fi
+  log_info "最新版本固定的 pi：${pin:-未知}"
+  [ "$latest" = "$current" ] || log_info "运行 pi-bedrock-update 执行更新"
+}
+
+# 下载指定 sha 的归档并解压到 DIR 下；成功时输出源码目录
+download_source() {
+  local sha="$1" dir="$2" archive="$2/src.tar.gz" top
+  require_cmd curl tar
+  log_info "下载 $REPO_URL 的提交 $(short "$sha")"
+  _curl -o "$archive" "$REPO_URL/archive/$sha.tar.gz" || die "下载源码失败：$REPO_URL/archive/$sha.tar.gz"
+  # 解压前检查清单：源码中不应有符号链接 / 硬链接 / 设备文件、绝对路径或 ..
+  # 先完整读取清单再用 here-string 匹配：不把输出管道给 grep -q（pipefail 下上游被 SIGPIPE 终止会让匹配结果被忽略）
+  local listing names
+  listing="$(tar -tvzf "$archive" 2>/dev/null)" || die "无法读取源码归档"
+  names="$(tar -tzf "$archive" 2>/dev/null)" || die "无法读取源码归档"
+  if grep -q '^[^-d]' <<<"$listing"; then die "下载的源码中包含链接或特殊文件，已拒绝"; fi
+  if grep -Eq '(^/|(^|/)\.\.(/|$))' <<<"$names"; then die "下载的源码中包含非法路径，已拒绝"; fi
+  mkdir -p "$dir/x"
+  tar -xzf "$archive" -C "$dir/x" --no-same-owner || die "解压源码失败"
+  rm -f "$archive"
+  # 源码中不应有符号链接：有则拒绝（防止解压出指向其他位置的链接）
+  local links
+  links="$(find "$dir/x" -type l -print 2>/dev/null || true)"
+  [ -z "$links" ] || die "下载的源码中包含符号链接，已拒绝"
+  top="$(find "$dir/x" -mindepth 1 -maxdepth 1 -type d | head -n1)"
+  { [ -n "$top" ] && is_repo "$top"; } || die "下载的归档不是 pi-cli-on-aws 源码"
+  printf '%s' "$top"
+}
+
+# 安装前确认：非默认来源（--source / 覆盖的仓库或分支）只在交互式终端中可用且总是确认；
+# 默认来源在交互式终端中确认（--yes 跳过），非交互时必须给出 --yes
+confirm_install() {
+  local what="$1"
+  if [ "$CUSTOM_ORIGIN" = 1 ] || [ -n "$SOURCE" ]; then
+    interactive || die "使用 --source 或覆盖 PI_BEDROCK_REPO_URL / PI_BEDROCK_REPO_BRANCH 时必须在交互式终端中运行（会要求确认）"
+    printf '⚠️  将从非默认来源安装：%s\n   安装脚本会以当前用户身份运行，并改写护栏、包装器与 pi 配置。请确认该来源可信。\n' "$what" >&2
+    ask "继续？" || die "已取消"
+    return 0
+  fi
+  [ "$YES" = 1 ] && return 0
+  interactive || die "非交互环境中运行需要显式给出 --yes（将安装 $what）"
+  printf '将安装 %s\n' "$what" >&2
+  ask "继续？" || die "已取消"
+}
+
+# 本地（非 CloudShell）凭证无效时 install.sh 会进入引导或失败：先检查，避免下载后才失败
+check_credentials() {
+  is_cloudshell && return 0
+  command -v aws >/dev/null 2>&1 || return 0
+  aws sts get-caller-identity --output text >/dev/null 2>&1 ||
+    die "AWS 凭证无效或已过期（profile ${AWS_PROFILE:-默认}），请先运行 pi-bedrock-login，再运行 pi-bedrock-update"
+}
+
+WORK=""
+cleanup() { [ -n "$WORK" ] && { chmod -R u+w "$WORK" 2>/dev/null; rm -rf "$WORK"; }; return 0; }
+
+main() {
+  local src sha="" what
+  # --check 只做只读查询，不依赖保存的选项
+  if [ "$CHECK" = 1 ]; then
+    check_updates
+    return 0
+  fi
+  [ "$RESET" = 1 ] || load_saved_args
+  [ ${#FORGET[@]} -gt 0 ] && forget_saved_args
+  [ -n "${PI_AWS_PROFILE:-}" ] && [ -z "${AWS_PROFILE:-}" ] && export AWS_PROFILE="$PI_AWS_PROFILE"
+  check_credentials
+  if [ -n "$SOURCE" ]; then
+    if is_windows; then SOURCE="$(cygpath -u "$SOURCE" 2>/dev/null || printf '%s' "$SOURCE")"; fi
+    is_repo "$SOURCE" || die "$SOURCE 不是 pi-cli-on-aws 源码目录"
+    src="$(cd "$SOURCE" && pwd -P)"
+    confirm_install "本地源码目录 $src"
+    log_info "使用本地源码目录 $src（不下载）"
+  else
+    sha="$(latest_sha)"
+    [ -n "$sha" ] || die "无法查询 $REPO_URL 的 $BRANCH 分支最新提交（网络不通或触发 GitHub API 限流），请稍后重试"
+    if [ "$sha" = "${PI_BEDROCK_SRC_REV:-}" ]; then log_info "本工具已是最新（$(short "$sha")），仍会重新运行安装以应用选项 / 修复安装"; fi
+    what="$REPO_URL 的提交 $(short "$sha")（$BRANCH 分支最新）"
+    if [ -n "${PI_BEDROCK_SRC_REV:-}" ] && [ "$PI_BEDROCK_SRC_REV" != "$sha" ]; then what="$what；变更：$REPO_URL/compare/$PI_BEDROCK_SRC_REV...$sha"; fi
+    confirm_install "$what"
+    # 临时目录位于受保护的安装目录内；结束（含失败）后删除（trap 先于 mktemp 设置，cleanup 允许 WORK 为空）
+    trap cleanup EXIT
+    WORK="$(mktemp -d "$PI_BEDROCK_HOME/.update.XXXXXX")"
+    src="$(download_source "$sha" "$WORK")"
+  fi
+  local new_pin saved_pin
+  new_pin="$(pinned_pi_version <"$src/lib/common.sh")"
+  saved_pin="$(saved_value --pi-version)"
+  log_info "pi 版本：当前 $(installed_pi_version) → 新源码固定 ${new_pin}"
+  if [ -n "$saved_pin" ] && [ "$saved_pin" != "$new_pin" ]; then
+    log_warn "保存的选项中有 --pi-version ${saved_pin}，将安装该版本而不是 ${new_pin}（用 --forget --pi-version 改用固定版本）"
+  fi
+  log_info "运行 install.sh ${SAVED_ARGS[*]-}${PASSTHROUGH[*]+ ${PASSTHROUGH[*]}}"
+  # 只传路径、凭证 profile、默认区域与新源码的提交；模型、备用模型链、源区域等由新版本的默认值 / 保存的选项
+  # 与重新探测决定（新默认值才能生效；探测无结论时 install.sh 沿用 env 文件中上次的源区域）
+  unset PI_BEDROCK_MODEL PI_BEDROCK_FALLBACK_MODELS PI_BEDROCK_REGION PI_BEDROCK_NODE_BIN PI_BEDROCK_PI_BIN \
+    PI_AWS_MCP_PROXY_BIN PI_GUARD_RUNTIME_ROOTS PI_BEDROCK_SRC_REV
+  if [ -n "$sha" ]; then export PI_BEDROCK_SRC_REV="$sha"; fi
+  export PI_BEDROCK_HOME PI_BIN_DIR PI_CODING_AGENT_DIR
+  if [ -n "${PI_DEFAULT_AWS_REGION:-}" ]; then export PI_DEFAULT_AWS_REGION; fi
+  # Windows：install.ps1 会传入真实架构；Windows on ARM 上 x64 版 Git Bash 的 uname -m 为 x86_64
+  if is_windows && [ -z "${PI_HOST_ARCH:-}" ]; then
+    case "${PROCESSOR_ARCHITEW6432:-${PROCESSOR_ARCHITECTURE:-}}" in
+      ARM64) export PI_HOST_ARCH=arm64 ;;
+      AMD64) export PI_HOST_ARCH=x86_64 ;;
+    esac
+  fi
+  bash "$src/install.sh" ${SAVED_ARGS[@]+"${SAVED_ARGS[@]}"} ${PASSTHROUGH[@]+"${PASSTHROUGH[@]}"}
+  log_info "更新完成：请重新启动 pi（已打开的会话仍使用旧版本）"
+}
+
+main

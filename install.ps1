@@ -1,6 +1,6 @@
 ﻿<#
 .SYNOPSIS
-  pi-cli-on-aws Windows 安装器：安装 pi coding agent（默认 Amazon Bedrock + Kimi K3.1）、AWS MCP Server、
+  pi-cli-on-aws Windows 安装器：安装 pi coding agent（默认 Amazon Bedrock + Claude Sonnet 5）、AWS MCP Server、
   运维 skills 与 AWS 写操作护栏。
 
 .DESCRIPTION
@@ -21,6 +21,8 @@ param(
   [string]$Region,
   [switch]$NoProbe,
   [string]$Model,
+  # 备用模型链，逗号分隔且需加引号（如 'global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1'）；none 表示不降级
+  [string]$FallbackModels,
   [ValidateSet('off', 'minimal', 'low', 'medium', 'high', 'xhigh', 'max')][string]$Thinking,
   [switch]$NoMcp,
   [switch]$NoSkills,
@@ -266,12 +268,13 @@ function ConvertTo-BashArgs {
   if ($Region) { $list.Add('--region'); $list.Add($Region) }
   if ($NoProbe) { $list.Add('--no-probe') }
   if ($Model) { $list.Add('--model'); $list.Add($Model) }
+  if ($FallbackModels) { $list.Add('--fallback-models'); $list.Add($FallbackModels) }
   if ($Thinking) { $list.Add('--thinking'); $list.Add($Thinking) }
   if ($NoMcp) { $list.Add('--no-mcp') }
   if ($NoSkills) { $list.Add('--no-skills') }
   if ($Skills) { $list.Add('--skills'); $list.Add($Skills) }
   if ($AllModels) { $list.Add('--all-models') }
-  foreach ($a in $list) { if ($a -notmatch '^[A-Za-z0-9._:/=-]+$') { throw "非法参数: $a" } }
+  foreach ($a in $list) { if ($a -notmatch '^[A-Za-z0-9._:/=,-]+$') { throw "非法参数: $a" } }
   for ($i = 0; $i -lt $list.Count; $i += 1) {
     if ($list[$i] -notmatch '^--' -and $list[$i] -match '^-') { throw "参数值不能以 - 开头: $($list[$i])" }
   }

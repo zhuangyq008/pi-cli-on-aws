@@ -7,12 +7,13 @@ setup() {
   source "$REPO_ROOT/lib/region.sh"
   export PI_BEDROCK_PROBE_REGIONS="us-east-1 us-west-2 eu-north-1 ap-southeast-1"
   export STUB_AWS_LOG="$SANDBOX/aws-calls.log"
-  # aws 桩：按 STUB_AWS_RESULTS（"region=status ..."）返回对应的 CLI 错误
+  # aws 桩：按 STUB_AWS_RESULTS（"region=status" 或按模型区分的 "model@region=status"）返回对应的 CLI 错误
   make_stub aws '
-region=""; while [ $# -gt 0 ]; do [ "$1" = "--region" ] && region="$2"; shift; done
+region="" model=""; while [ $# -gt 0 ]; do [ "$1" = "--region" ] && region="$2"; [ "$1" = "--model-id" ] && model="$2"; shift; done
 echo "$region" >>"$STUB_AWS_LOG"
 status=error
 for kv in $STUB_AWS_RESULTS; do [ "${kv%%=*}" = "$region" ] && status="${kv#*=}"; done
+for kv in $STUB_AWS_RESULTS; do [ "${kv%%=*}" = "$model@$region" ] && status="${kv#*=}"; done
 case "$status" in
   ok) echo end_turn; exit 0 ;;
   throttled) echo "aws: [ERROR]: An error occurred (ThrottlingException) when calling the Converse operation (reached max retries: 0): Too many tokens, please wait before trying again." >&2 ;;
@@ -88,4 +89,37 @@ teardown() { teardown_sandbox; }
   export STUB_AWS_RESULTS="me-central-1=ok"
   region="$(select_bedrock_region m me-central-1 2>/dev/null)"
   [ "$region" = me-central-1 ]
+}
+
+@test "select_bedrock_target: 主模型可用时不探测备用模型" {
+  export STUB_AWS_RESULTS="main@us-east-1=ok"
+  target="$(select_bedrock_target main fb1,fb2 us-east-1 2>/dev/null)"
+  [ "$target" = $'main\tus-east-1' ]
+  [ "$(wc -l <"$STUB_AWS_LOG")" -eq 1 ]
+}
+
+@test "select_bedrock_target: 主模型全部限流时降级到第一个可用的备用模型及其区域" {
+  export STUB_AWS_RESULTS="us-east-1=throttled us-west-2=throttled eu-north-1=throttled ap-southeast-1=throttled fb2@us-west-2=ok"
+  target="$(select_bedrock_target main fb1,fb2 us-east-1 2>/dev/null)"
+  [ "$target" = $'fb2\tus-west-2' ]
+}
+
+@test "select_bedrock_target: 某个模型无权限不影响后续备用模型；全部失败时有权限问题返回 3" {
+  export STUB_AWS_RESULTS="us-east-1=throttled us-west-2=throttled eu-north-1=throttled ap-southeast-1=throttled main@us-east-1=denied main@us-west-2=denied main@eu-north-1=denied main@ap-southeast-1=denied fb1@ap-southeast-1=ok"
+  target="$(select_bedrock_target main fb1 us-east-1 2>/dev/null)"
+  [ "$target" = $'fb1\tap-southeast-1' ]
+  export STUB_AWS_RESULTS="us-east-1=throttled us-west-2=throttled eu-north-1=throttled ap-southeast-1=throttled main@us-east-1=nocreds"
+  run select_bedrock_target main fb1 us-east-1
+  [ "$status" -eq 3 ]
+}
+
+@test "select_bedrock_target: 无备用模型或备用与主模型相同时只探测主模型；全部限流返回 4" {
+  export STUB_AWS_RESULTS="us-east-1=throttled us-west-2=throttled eu-north-1=throttled ap-southeast-1=throttled"
+  run select_bedrock_target main "" us-east-1
+  [ "$status" -eq 4 ]
+  [ "$(wc -l <"$STUB_AWS_LOG")" -eq 4 ]
+  : >"$STUB_AWS_LOG"
+  run select_bedrock_target main main us-east-1
+  [ "$status" -eq 4 ]
+  [ "$(wc -l <"$STUB_AWS_LOG")" -eq 4 ]
 }

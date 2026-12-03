@@ -58,19 +58,23 @@ revert_settings() {
   log_info "已回滚 settings.json / mcp.json 中本工具写入的内容"
 }
 
-remove_ops_integrations() {
-  local guard="$PI_CODING_AGENT_DIR/extensions/aws-ops-guard" backup
-  if [ -f "$guard/.pi-bedrock-managed" ]; then
-    chmod -R u+w "$guard"
-    rm -rf "$guard"
-    backup="$(find "$PI_CODING_AGENT_DIR/.pi-bedrock-backup" -maxdepth 1 -name 'aws-ops-guard.*' -type d 2>/dev/null | sort | tail -n1 || true)"
-    if [ -n "$backup" ]; then
-      mv -f "$backup" "$guard"
-      log_info "已恢复安装前的 aws-ops-guard 扩展"
-    fi
-    rmdir "$PI_CODING_AGENT_DIR/.pi-bedrock-backup" 2>/dev/null || true
-    log_info "已移除 aws-ops-guard 扩展"
+remove_extension() {
+  local name="$1" dir="$PI_CODING_AGENT_DIR/extensions/$1" backup
+  [ -f "$dir/.pi-bedrock-managed" ] || return 0
+  chmod -R u+w "$dir"
+  rm -rf "$dir"
+  backup="$(find "$PI_CODING_AGENT_DIR/.pi-bedrock-backup" -maxdepth 1 -name "$name.*" -type d 2>/dev/null | sort | tail -n1 || true)"
+  if [ -n "$backup" ]; then
+    mv -f "$backup" "$dir"
+    log_info "已恢复安装前的 $name 扩展"
   fi
+  log_info "已移除 $name 扩展"
+}
+
+remove_ops_integrations() {
+  remove_extension aws-ops-guard
+  remove_extension ops-assistant
+  rmdir "$PI_CODING_AGENT_DIR/.pi-bedrock-backup" 2>/dev/null || true
   remove_aws_skills
   remove_agent_rules
   log_info "已移除 AWS skills 与 AGENTS.md 托管段落"
@@ -78,10 +82,10 @@ remove_ops_integrations() {
 
 remove_wrappers() {
   local f
-  for f in pi.cmd pi-bedrock-doctor.cmd pi-bedrock-login.cmd; do
+  for f in pi.cmd pi-bedrock-doctor.cmd pi-bedrock-login.cmd pi-bedrock-update.cmd; do
     if [ -f "$PI_BIN_DIR/$f" ] && grep -q 'pi-cli-bedrock' "$PI_BIN_DIR/$f"; then rm -f "$PI_BIN_DIR/$f"; fi
   done
-  for f in pi pi-bedrock-doctor pi-bedrock-login; do
+  for f in pi pi-bedrock-doctor pi-bedrock-login pi-bedrock-update; do
     if [ -f "$PI_BIN_DIR/$f" ] && grep -q 'pi-cli-bedrock' "$PI_BIN_DIR/$f"; then
       chmod u+w "$PI_BIN_DIR/$f"
       rm -f "$PI_BIN_DIR/$f"

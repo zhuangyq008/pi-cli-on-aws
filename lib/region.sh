@@ -115,3 +115,29 @@ _pick_first_ok() {
   [ "$denied" = 1 ] && return 3
   return 4
 }
+
+# select_bedrock_target PRIMARY FALLBACKS CURRENT_REGION
+#   依次为主模型与备用模型（FALLBACKS 逗号分隔）选择可用的源区域，第一个可用者胜出
+#   stdout：「模型<TAB>区域」（成功时）
+#   返回码：0 选中；3 任一模型遇到凭证 / 权限问题且无模型可用；4 所有模型在所有候选区域均不可用
+#   权限问题也继续尝试下一个模型：AccessDenied 可能只针对某个模型（如未提交 Anthropic 使用场景表单、未订阅 Marketplace）；
+#   无凭证时每个模型只多一次探测（select_bedrock_region 首个区域即返回）
+select_bedrock_target() {
+  local primary="$1" fallbacks="$2" current="$3" model chosen rc denied=0
+  local -a models=("$primary") extra=()
+  [ -n "$fallbacks" ] && IFS=, read -r -a extra <<<"$fallbacks"
+  for model in ${extra[@]+"${extra[@]}"}; do
+    [ "$model" = "$primary" ] || models+=("$model")
+  done
+  for model in "${models[@]}"; do
+    [ "$model" = "$primary" ] || log_warn "改为探测备用模型 $model"
+    rc=0
+    chosen="$(select_bedrock_region "$model" "$current")" || rc=$?
+    case "$rc" in
+      0) printf '%s\t%s' "$model" "$chosen"; return 0 ;;
+      3) denied=1 ;;
+    esac
+  done
+  [ "$denied" = 1 ] && return 3
+  return 4
+}

@@ -3,7 +3,7 @@
 # 注意：bin/pi 包装器只 source 本文件（不依赖 common.sh），保持启动开销最小。
 
 # env 文件允许的键（白名单）。env 文件按 KEY=VALUE 逐行解析，绝不 source/eval。
-PI_BEDROCK_ENV_KEYS="PI_BEDROCK_REGION PI_BEDROCK_MODEL PI_BEDROCK_NODE_BIN PI_BEDROCK_PI_BIN PI_AWS_MCP_PROXY_BIN PI_BIN_DIR PI_CODING_AGENT_DIR PI_DEFAULT_AWS_REGION PI_AWS_PROFILE PI_GUARD_RUNTIME_ROOTS"
+PI_BEDROCK_ENV_KEYS="PI_BEDROCK_REGION PI_BEDROCK_MODEL PI_BEDROCK_FALLBACK_MODELS PI_BEDROCK_SRC_REV PI_BEDROCK_NODE_BIN PI_BEDROCK_PI_BIN PI_AWS_MCP_PROXY_BIN PI_BIN_DIR PI_CODING_AGENT_DIR PI_DEFAULT_AWS_REGION PI_AWS_PROFILE PI_GUARD_RUNTIME_ROOTS"
 PI_BEDROCK_PREFIX_TAG="pi-bedrock:restore-shell-region"
 PI_BEDROCK_MARKER_BEGIN="# >>> pi-bedrock >>>"
 PI_BEDROCK_MARKER_END="# <<< pi-bedrock <<<"
@@ -12,8 +12,8 @@ _env_key_allowed() {
   case " $PI_BEDROCK_ENV_KEYS " in *" $1 "*) return 0 ;; *) return 1 ;; esac
 }
 
-# 值只允许路径/区域/模型 ID 常见字符，拒绝 $ ` ; 空格 等可被解释的字符
-_env_value_safe() { [[ "$1" =~ ^[A-Za-z0-9._:/@+-]*$ ]]; }
+# 值只允许路径/区域/模型 ID 常见字符（逗号用于模型列表），拒绝 $ ` ; 空格 等可被解释的字符
+_env_value_safe() { [[ "$1" =~ ^[A-Za-z0-9._:/@+,-]*$ ]]; }
 
 # load_env_file FILE：把白名单内的键导出到当前 shell。已存在的环境变量优先（运行时覆盖）。
 load_env_file() {

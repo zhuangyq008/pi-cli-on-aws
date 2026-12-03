@@ -142,6 +142,13 @@ ENV
   [ ! -e /tmp/pwned-by-env ]
 }
 
+@test "load_env_file: 备用模型列表（逗号分隔）可写入并读回" {
+  write_env_file "$PI_BEDROCK_HOME/env" PI_BEDROCK_FALLBACK_MODELS=global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1
+  unset PI_BEDROCK_FALLBACK_MODELS
+  load_env_file "$PI_BEDROCK_HOME/env"
+  [ "$PI_BEDROCK_FALLBACK_MODELS" = global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1 ]
+}
+
 @test "load_env_file: 运行时环境变量优先于文件" {
   write_env_file "$PI_BEDROCK_HOME/env" PI_BEDROCK_REGION=ap-southeast-1
   export PI_BEDROCK_REGION=eu-north-1

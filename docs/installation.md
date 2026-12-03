@@ -95,9 +95,10 @@ AWS Region（必填，例如 us-east-1、ap-northeast-1） [us-east-1]:
 bash install.sh [选项]
   --region REGION     固定 Bedrock 源区域（默认: 自动探测）
   --no-probe          不探测区域，pi 直接使用 AWS_REGION
-  --model ID          默认模型（默认: global.moonshotai.kimi-k3.1）
+  --model ID          默认模型（默认: global.anthropic.claude-sonnet-5）
+  --fallback-models L 备用模型链，逗号分隔（默认: global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1；none 表示不降级）
   --thinking LEVEL    默认思考等级 off|minimal|low|medium|high|xhigh|max（默认: medium）
-  --pi-version VER    pi 版本（默认: 1.5.2，可设为 latest）
+  --pi-version VER    pi 版本（默认: 1.7.0，可设为 latest）
   --node MODE         auto|private|system（默认: auto，复用 PATH 中 >= 22.19 的 Node.js）
   --python MODE       MCP 代理的 Python：auto|managed|system（默认: auto，复用 PATH 中的 3.11–3.14）
   --no-mcp            不安装 AWS MCP Server（节省约 120–230 MB）
@@ -107,7 +108,7 @@ bash install.sh [选项]
   --no-bashrc         不修改 ~/.bashrc
 ```
 
-Windows 使用 `install.ps1` 的同名参数（见"本地安装：Windows"；`-Skills core|full|none`）。Windows 上始终使用私有 Node.js、固定版本的 uv 与托管 Python（不复用本机版本）。
+Windows 使用 `install.ps1` 的同名参数（见"本地安装：Windows"；`-Skills core|full|none`；备用模型链需加引号：`-FallbackModels 'a,b'`）。Windows 上始终使用私有 Node.js、固定版本的 uv 与托管 Python（不复用本机版本）。
 
 ### 复用本机已有的 Node.js / uv / Python
 
@@ -145,18 +146,21 @@ Bedrock 区域探测、MCP 代理安装（uv / Python / 依赖）与 Node.js / p
 | `PI_OPS_AWS_REGION` | 覆盖运维区域（AWS MCP 默认操作区域） |
 | `PI_AWS_MCP_ENDPOINT_REGION` | 覆盖 AWS MCP Server endpoint 区域（默认按运维区域就近选择 8 个支持区域之一） |
 | `PI_AWS_OPS_GUARD` | `confirm`（默认）/ `readonly` / `off` |
+| `PI_BEDROCK_FALLBACK_MODELS` | 覆盖运行时的备用模型链（逗号分隔；空串表示不降级） |
 
 ## 修改了哪些文件
 
 | 路径 | 内容 | 卸载时 |
 |---|---|---|
-| `~/.local/bin/pi`、`pi-bedrock-doctor` | 包装器与自检脚本 | 删除（若安装前有同名文件则恢复） |
-| `~/.local/share/pi-bedrock/` | pi、MCP proxy、env 配置、`settings.orig.json`（安装前的原值）；未复用本机版本时还有私有 Node、uv、托管 Python | 删除（复用的本机 Node / uv / Python 不受影响） |
+| `~/.local/bin/pi`、`pi-bedrock-doctor`、`pi-bedrock-login`、`pi-bedrock-update` | 包装器、自检、重新登录与更新脚本 | 删除（若安装前有同名文件则恢复） |
+| `~/.local/share/pi-bedrock/` | pi、MCP proxy、env 配置、`install-args`（保存的安装选项）、`settings.orig.json`（安装前的原值）；未复用本机版本时还有私有 Node、uv、托管 Python | 删除（复用的本机 Node / uv / Python 不受影响） |
 | `~/.pi/agent/settings.json` | `defaultProvider` / `defaultModel` / `defaultThinkingLevel` / `enabledModels` / `shellCommandPrefix` / `selfUpdateCommand` | 恢复安装前的原值（安装后被用户改过的保留） |
 | `~/.pi/agent/mcp.json` | `aws-mcp` 条目（不覆盖用户自建的同名条目） | 删除该条目 |
 | `~/.pi/agent/AGENTS.md` | 托管段落（段落外的用户内容不受影响） | 删除该段落 |
 | `~/.pi/agent/skills/aws-agent-toolkit/` | 官方 skills（`--skills` 选择的集合） | 删除 |
 | `~/.pi/agent/extensions/aws-ops-guard/` | 写操作护栏（只读；原有同名目录备份到 `~/.pi/agent/.pi-bedrock-backup/`） | 删除并恢复备份 |
+| `~/.pi/agent/extensions/ops-assistant/` | 状态栏、模型降级、运维命令、凭证过期提示（只读；备份规则同上） | 删除并恢复备份 |
+| `~/pi-reports/` | `/report` 导出的报告（首次使用时创建） | **保留**（用户数据） |
 | `~/.bashrc` | 托管段落：把 `~/.local/bin` 加到 PATH | 删除该段落 |
 | `~/.aws/credentials`、`~/.aws/config` | 仅在凭证引导中选择 1 / 2 / 3 时写入 `[pi-bedrock]` profile | **保留**（可用 `aws configure` 管理） |
 | `~/.local/bin/*.cmd`（Windows） | pi / doctor / login 的 cmd shim | 删除 |
@@ -167,19 +171,49 @@ Bedrock 区域探测、MCP 代理安装（uv / Python / 依赖）与 Node.js / p
 
 ## 更新
 
-获取最新源码后重新运行安装器即可，过程是增量的：已安装的 Node.js、pi、MCP proxy 会跳过，skills 按 `--skills` 重新复制（本地复制，不联网），运维规则（`~/.pi/agent/AGENTS.md` 托管段落）、护栏扩展、包装器与 settings 会更新为新版本。请使用**与首次安装相同的参数**（例如首次用了 `--no-mcp`，更新时也要带上，否则会重新安装 MCP）。
+```bash
+pi-bedrock-update            # 拉取最新版本，按上次安装的选项增量更新（含本工具固定的 pi 版本）
+pi-bedrock-update --check    # 只检查：本工具的新提交、最新源码固定的 pi 版本（不修改任何文件）
+```
 
-CloudShell / macOS / Linux：
+Windows 在 PowerShell 中同样运行 `pi-bedrock-update`（经 Git Bash 执行）。更新后需要**重新启动 pi**（已打开的会话仍使用旧版本）。
+
+`pi-bedrock-update` 的流程：
+
+1. **确定版本**：用 GitHub API 查询 `main` 分支最新提交的 sha；交互式终端中显示将要安装的提交与 GitHub 变更对比链接并确认（`--yes` 跳过）。**非交互环境（脚本、agent 的 bash 工具）必须显式给出 `--yes`**，且只能安装默认仓库的 `main` 分支。本地（非 CloudShell）会先检查 AWS 凭证，无效时提示先运行 `pi-bedrock-login`
+2. **获取源码**：下载**该 sha** 的归档（约 5 MB，仅 HTTPS，含重定向）到安装目录下新建的临时目录，校验是本项目源码、不含符号链接后使用，结束后删除。**不使用本地 git 克隆**：克隆目录不在护栏保护范围内，agent 可能篡改其中的文件、hooks 或 git 配置
+3. **复用选项**：首次安装（以及之后每次安装）显式使用的选项会规范化保存到 `~/.local/share/pi-bedrock/install-args`（如 `--no-mcp`、`--model`、`--thinking`），更新时自动带上；命令行中给出的选项追加在后面并以它为准，同时成为新的保存值
+4. **运行新版本的 `install.sh`**：增量更新，已是目标版本的 Node.js / pi / MCP proxy 会跳过；运维规则、skills、两个扩展、包装器与 settings 更新为新版本；安装的提交 sha 记录到 env 文件的 `PI_BEDROCK_SRC_REV`（`--check` 用它比较）
+5. **新默认值生效**：模型、备用模型链等不从旧的 env 文件继承，而是取新版本的默认值（或你显式保存的选项）。例如从旧版本（默认 Kimi K3.1）更新后，默认模型变为 Claude Sonnet 5。Bedrock 源区域会重新探测，探测无结论（凭证 / 权限问题、全部被限流）时沿用上次固定的区域
+
+| 用法 | 说明 |
+|---|---|
+| `pi-bedrock-update --thinking high` | 更新并修改选项（之后的更新会沿用） |
+| `pi-bedrock-update --reset-args` | 不复用保存的选项，恢复默认值（可同时给出新选项） |
+| `pi-bedrock-update --forget --no-mcp` | 从保存的选项中去掉一项（带值的选项连同值一起去掉），可重复 |
+| `pi-bedrock-update --source DIR` | 使用本地源码目录，不下载（离线 / 内网环境）。**仅限交互式终端，且总是确认（`--yes` 无效）**；需要你自行确认该目录可信，例如刚 clone 的官方仓库 |
+| `pi-bedrock-update --yes` | 不询问，直接安装默认仓库 `main` 分支的最新提交（非交互环境中必须给出） |
+| `PI_BEDROCK_REPO_URL` / `PI_BEDROCK_REPO_BRANCH` | 归档下载的仓库（仅 `https://github.com/<owner>/<repo>`）与分支，默认本仓库 `main`；**覆盖时仅限交互式终端并总是确认** |
+
+### pi 的版本
+
+- pi 固定在本项目验证过的版本（当前见 `lib/common.sh` 的 `PI_VERSION`），安装时校验内置的 tarball sha512 并使用 `--ignore-scripts`。`pi-bedrock-update` 只会把 pi 升级到**新源码中固定的版本**
+- 想提前使用其他版本：`pi-bedrock-update --pi-version 1.x.y`（或 `latest`）。未内置哈希的版本只依赖 npm registry 的完整性校验，安装时会提示；该选项会被保存，之后的更新会一直使用它（更新时会提示与新固定版本不同），恢复固定版本用 `--forget --pi-version`
+- agent 在会话中运行 `pi-bedrock-update` 时：aws-ops-guard 对常见写法要求人工确认（基于命令文本，尽力而为，变量拼接 / 编码等刻意混淆无法覆盖）；更主要的是脚本自身的限制——agent 的 bash 工具没有终端，`--source` 与仓库 / 分支覆盖一律拒绝，默认流程也必须显式 `--yes`，最多只能安装官方仓库 `main` 分支的最新提交
+- pi 自带的 `pi update` 会直接用 npm 安装 pi.dev 上的最新版本（安装器已把它指向本工具的 npm 目录），**不经过本项目的哈希校验与兼容性验证**；面向客户的环境建议统一使用 `pi-bedrock-update`
+
+### 手动更新
+
+不使用 `pi-bedrock-update` 时，获取最新源码后用**与首次安装相同的参数**重新运行安装器：
 
 ```bash
-# 源码目录还在：git -C pi-cli-on-aws pull；已删除则重新 clone
-git clone https://github.com/zhuangyq008/pi-cli-on-aws.git 2>/dev/null || git -C pi-cli-on-aws pull
-bash pi-cli-on-aws/install.sh
+git -C pi-cli-on-aws pull        # 源码目录已删除则重新 git clone
+bash pi-cli-on-aws/install.sh    # 直接运行 install.sh 时，本次的选项同样会保存到 install-args
 ```
 
 Windows（PowerShell）：重新下载 zip 并解压（见"本地安装：Windows"），然后运行 `powershell -ExecutionPolicy Bypass -File .\pi-cli-on-aws-main\install.ps1`。
 
-更新后需要**重新启动 pi**（已打开的会话仍使用旧规则）。可以运行 `pi-bedrock-doctor` 自检，或用 `grep -c 工具选择 ~/.pi/agent/AGENTS.md` 确认新规则已生效（输出 1）。
+可以运行 `pi-bedrock-doctor` 自检，或用 `grep -c 工具选择 ~/.pi/agent/AGENTS.md` 确认新规则已生效（输出 1）。
 
 ## 卸载
 
@@ -212,8 +246,21 @@ pi 内置的 Bedrock 模型目录约有 200 个模型，其中多数在某个区
 | 概念 | 默认值 | 作用 |
 |---|---|---|
 | **运维区域** `PI_OPS_AWS_REGION` | CloudShell 当前区域 | AWS MCP 的默认操作区域；agent 在 bash 中执行的 `aws` 命令也使用它 |
-| **Bedrock 源区域** `PI_BEDROCK_REGION` | 安装时自动探测 | 只影响 pi 调用 Kimi K3.1 的源区域 |
+| **Bedrock 源区域** `PI_BEDROCK_REGION` | 安装时自动探测 | 只影响 pi 调用模型（Bedrock）的源区域 |
 
 `global.*` 跨区域推理的 TPM 配额按**源区域**分别计算，有些账号在多数区域默认为 0，此时会一直报 `ThrottlingException`。安装器会先用当前区域做一次极小的探测调用（`maxTokens=16`），失败时并行探测其他区域，选出第一个可用的（同一大洲优先），并**只对 pi 的模型调用**固定该区域；agent 的 bash 工具与 AWS MCP 仍使用 CloudShell 原区域。`global.*` 推理配置文件本身就会在全球商业区域间路由，源区域只决定配额与 CloudWatch 指标的归属。
 
-> 实测中曾遇到账号的 Kimi K3.1 Global 配额只在 `ap-southeast-1` / `eu-north-1` / `sa-east-1` 等少数源区域非 0。长期使用建议在 Service Quotas 中为常用区域申请 *Global cross-region model inference tokens per minute for Moonshot AI Kimi K3.1* 提额，然后重新运行 `install.sh`。
+> 实测中曾遇到账号的 Kimi K3.1（旧版本默认模型，现为最后一级备用模型）Global 配额只在 `ap-southeast-1` / `eu-north-1` / `sa-east-1` 等少数源区域非 0。长期使用建议在 Service Quotas 中为常用区域申请 *Global cross-region model inference tokens per minute for Moonshot AI Kimi K3.1* 提额，然后重新运行 `install.sh`。
+
+### 默认模型与自动降级
+
+默认模型为 `global.anthropic.claude-sonnet-5`（1M 上下文、128K 输出、支持全部 thinking 档位）。备用模型链默认为 `global.anthropic.claude-sonnet-5-5` → `global.moonshotai.kimi-k3.1`，各模型的配额相互独立：
+
+- **安装时**：主模型在所有候选源区域都不可用（限流、未开通、无权限）时，依次探测备用模型，把第一个可用的模型写为默认模型并固定其源区域（日志中会醒目提示）。此时运行时的降级链从该备用模型开始，不再包含原主模型；开通 / 提额后重新运行 `install.sh` 即可恢复
+- **会话中**：pi 自身的重试（默认 3 次，指数退避）用尽后仍报限流（`ThrottlingException`、`ServiceUnavailable` 等）或模型不可用（`model identifier is invalid`、模型级 `AccessDenied`）时，ops-assistant 切换到链中的下一个模型，并自动发送一条"从中断处继续，不要重复已执行的写操作"的提示继续当前任务；写操作仍逐次确认。降级 15 分钟后，用户的下一条输入会先尝试切回主模型（仍被限流会再次自动降级）；期间用 `/model` 手动选择的模型不会被自动切换
+- 会话中的降级沿用当前 Bedrock 源区域；备用模型在该区域不可用时会被跳过（`pi-bedrock-doctor` 会逐个检查备用模型的可用性）
+- 凭证过期导致的失败不会触发降级，而是提示重新登录（CloudShell：刷新页面；本地：`pi-bedrock-login`）
+- 降级会把当前会话上下文（可能包含账号 ID、成本数据、安全发现）发送给备用模型；默认链中的 Kimi K3.1 是第三方厂商模型。不希望跨厂商时用 `--fallback-models global.anthropic.claude-sonnet-5-5`，完全关闭用 `--fallback-models none`
+- 用 `pi-bedrock-update` 更新时会沿用上次显式给出的 `--model` / `--fallback-models`；直接运行 `install.sh` 时需要自己带上相同参数
+
+首次在账号中使用 Anthropic 模型需要先在 Bedrock 控制台提交一次使用场景表单（Model access / 模型目录中的提示），否则调用会报 `AccessDeniedException`，安装器会自动降级到下一个模型。

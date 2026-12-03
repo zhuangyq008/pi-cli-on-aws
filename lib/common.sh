@@ -44,11 +44,14 @@ git_bash_path() {
 # ---- 默认值（均可通过同名环境变量覆盖）-------------------------------------
 _PI_BASE_HOME="$(_pi_base_home)"
 : "${PI_PACKAGE:=@earendil-works/pi-coding-agent}"
-: "${PI_VERSION:=1.5.2}"                      # 已验证版本；设为 latest 可跟随上游
+: "${PI_VERSION:=1.7.0}"                      # 已验证版本；设为 latest 可跟随上游
 : "${PI_MIN_NODE:=22.19.0}"                   # pi 的 engines.node 下限
 : "${PI_NODE_DIST_BASE:=https://nodejs.org/dist}"
 : "${PI_BEDROCK_PROVIDER:=amazon-bedrock}"
-: "${PI_BEDROCK_MODEL:=global.moonshotai.kimi-k3.1}"
+: "${PI_BEDROCK_MODEL:=global.anthropic.claude-sonnet-5}"
+# 备用模型链（逗号分隔，按顺序降级；空串表示不降级）：安装时主模型在所有候选区域都不可用则依次探测，
+# 运行时 ops-assistant 扩展在限流 / 模型不可用时依次切换
+: "${PI_BEDROCK_FALLBACK_MODELS=global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1}"
 : "${PI_BEDROCK_THINKING:=medium}"
 : "${PI_BEDROCK_HOME:=$_PI_BASE_HOME/.local/share/pi-bedrock}"
 : "${PI_BIN_DIR:=$_PI_BASE_HOME/.local/bin}"
@@ -230,8 +233,18 @@ is_valid_install_path() { [[ "${1:-}" =~ ^([A-Za-z]:)?/[A-Za-z0-9._/@+-]+$ ]]; }
 
 is_valid_region() { [[ "${1:-}" =~ ^[a-z]{2}(-gov)?-[a-z]+-[0-9]$ ]]; }
 
-# Bedrock 模型 / 推理配置文件 ID，例如 global.moonshotai.kimi-k3.1 或 inference-profile ARN
+# Bedrock 模型 / 推理配置文件 ID，例如 global.anthropic.claude-sonnet-5 或 inference-profile ARN
 is_valid_model_id() { [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._:/-]{2,255}$ ]]; }
+
+# 逗号分隔的模型 ID 列表（可为空）
+is_valid_model_list() {
+  local list="${1:-}" id
+  local -a ids
+  [ -z "$list" ] && return 0
+  [[ "$list" == *,,* || "$list" == ,* || "$list" == *, ]] && return 1
+  IFS=, read -r -a ids <<<"$list"
+  for id in "${ids[@]}"; do is_valid_model_id "$id" || return 1; done
+}
 
 is_valid_thinking() {
   case "${1:-}" in off | minimal | low | medium | high | xhigh | max) return 0 ;; *) return 1 ;; esac

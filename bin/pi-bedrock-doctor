@@ -94,10 +94,26 @@ check_aws() {
   case "$status" in
     ok) ok "Bedrock Converse 调用 $PI_BEDROCK_MODEL @ $region 成功" ;;
     throttled) bad "ThrottlingException：$region 的 TPM 配额可能为 0。重新运行 install.sh 自动选择有配额的区域，或在 Service Quotas 申请提额" ;;
-    denied) bad "AccessDeniedException：需要 bedrock:InvokeModel / bedrock:InvokeModelWithResponseStream（首次使用第三方模型还需 aws-marketplace:Subscribe 等权限）" ;;
+    denied) bad "AccessDeniedException：需要 bedrock:InvokeModel / bedrock:InvokeModelWithResponseStream（首次使用 Anthropic 模型需在 Bedrock 控制台提交使用场景表单；第三方模型还需 aws-marketplace:Subscribe 等权限）" ;;
     unavailable) bad "$region 不支持推理配置文件 $PI_BEDROCK_MODEL" ;;
     *) bad "Bedrock 调用失败（${status}），可设置 PI_BEDROCK_DEBUG=1 查看详情" ;;
   esac
+  check_fallback_models "$region"
+}
+
+# 备用模型只影响降级能力：不可用时给出警告而不是失败
+check_fallback_models() {
+  local region="$1" model status
+  local -a models=()
+  if [ -z "${PI_BEDROCK_FALLBACK_MODELS:-}" ]; then
+    warn "未配置备用模型：主模型限流时不会自动切换（install.sh --fallback-models 配置）"
+    return
+  fi
+  IFS=, read -r -a models <<<"$PI_BEDROCK_FALLBACK_MODELS"
+  for model in "${models[@]}"; do
+    status="$(bedrock_probe "$region" "$model")"
+    if [ "$status" = ok ]; then ok "备用模型 $model @ $region 可用"; else warn "备用模型 $model @ $region 不可用（${status}），降级时将跳过"; fi
+  done
 }
 
 check_ops() {
@@ -112,6 +128,11 @@ check_ops() {
     warn "aws-ops-guard 处于只读模式，所有写操作都会被拒绝（/aws-guard confirm 切换）"
   else
     ok "aws-ops-guard 已启用（模式: confirm；审计日志 $PI_CODING_AGENT_DIR/aws-ops-guard.log）"
+  fi
+  if [ -f "$PI_CODING_AGENT_DIR/extensions/ops-assistant/index.ts" ]; then
+    ok "ops-assistant 已启用（状态栏账号信息、模型自动降级、/cost /alarms /investigate /security-check /report）"
+  else
+    warn "未找到 ops-assistant 扩展（重新运行 install.sh 安装）"
   fi
   # 复用的用户可写 Node / Python（nvm、Homebrew、pyenv 等）：护栏对写入这些目录的操作要求确认
   [ -n "${PI_GUARD_RUNTIME_ROOTS:-}" ] && ok "护栏额外保护复用的运行时目录: ${PI_GUARD_RUNTIME_ROOTS//:/, }"

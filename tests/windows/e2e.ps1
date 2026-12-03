@@ -68,11 +68,11 @@ Check 'AWS CLI v2 已安装' (Test-Path (Join-Path $env:ProgramFiles 'Amazon\AWS
 Check '凭证引导写入 [pi-bedrock] profile' ((Get-Content -Raw (Join-Path $env:USERPROFILE '.aws\credentials')) -match '\[pi-bedrock\]')
 Check 'env 文件记录 PI_AWS_PROFILE=pi-bedrock' ((Get-Content -Raw (Join-Path $piHome 'env')) -match 'PI_AWS_PROFILE=pi-bedrock')
 Check '安装日志中没有 Secret Access Key' (-not ((Get-Content -Raw $installLog).Contains($cred.SecretAccessKey)))
-foreach ($f in 'pi.cmd', 'pi-bedrock-doctor.cmd', 'pi-bedrock-login.cmd') { Check "生成 $f" (Test-Path (Join-Path $binDir $f)) }
+foreach ($f in 'pi.cmd', 'pi-bedrock-doctor.cmd', 'pi-bedrock-login.cmd', 'pi-bedrock-update.cmd') { Check "生成 $f" (Test-Path (Join-Path $binDir $f)) }
 $userPath = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment').GetValue('Path', '', 'DoNotExpandEnvironmentNames')
 Check '用户 PATH 包含 %USERPROFILE%\.local\bin' (($userPath -split ';') -contains $binDir)
 $settings = Get-Content -Raw (Join-Path $agentDir 'settings.json') | ConvertFrom-Json
-Check 'settings.json 默认模型为 Kimi K3.1' ($settings.defaultModel -eq 'global.moonshotai.kimi-k3.1')
+Check 'settings.json 默认模型为 Claude Sonnet 5' ($settings.defaultModel -eq 'global.anthropic.claude-sonnet-5')
 Check 'settings.json shellPath 指向 Git Bash' ($settings.shellPath -like '*\bin\bash.exe')
 Check 'settings.json selfUpdateCommand 使用 node.exe + npm-cli.js' (($settings.selfUpdateCommand -join ' ') -like '*node.exe*npm-cli.js install -g*')
 $mcp = (Get-Content -Raw (Join-Path $agentDir 'mcp.json') | ConvertFrom-Json).mcpServers.'aws-mcp'

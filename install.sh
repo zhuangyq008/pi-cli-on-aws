@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # pi-cli-bedrock 安装器：在 AWS CloudShell / macOS / Linux / Windows（Git Bash，由 install.ps1 调用）上安装
-# pi coding agent（默认 Amazon Bedrock + Kimi K3.1），并集成 AWS MCP Server、运维 skills 与 AWS 写操作护栏，
+# pi coding agent（默认 Amazon Bedrock + Claude Sonnet 5），并集成 AWS MCP Server、运维 skills 与 AWS 写操作护栏，
 # 用于云上运维（成本 / 可观测 / 告警）。幂等；所有文件位于 ${HOME}（CloudShell 重启后保留）。
 # 本地环境没有 AWS 凭证时引导配置（aws login / IAM Identity Center / Access Key / 已有 profile）。用法见 --help。
 set -euo pipefail
@@ -22,7 +22,8 @@ unset _lib
 # shellcheck disable=SC2034 # 供 lib/mcp.sh 使用（依赖锁文件位置）
 PI_BEDROCK_LIB_SRC="$SCRIPT_DIR/lib"
 INSTALL_MARKER=".pi-bedrock-managed"
-GUARD_FILES="index.ts classify.ts policy.ts shell.ts strict.ts awscli.ts script.ts ops.ts paths.ts redact.ts runtime.ts awsconfig.mjs awsconfig.d.mts snapshot.mjs"
+GUARD_FILES="index.ts confirm.ts classify.ts policy.ts shell.ts strict.ts awscli.ts script.ts ops.ts paths.ts redact.ts runtime.ts awsconfig.mjs awsconfig.d.mts snapshot.mjs"
+ASSISTANT_FILES="index.ts identity.ts fallback.ts commands.ts credentials.ts status.ts reports.ts"
 
 MIN_FREE_MB_BASE=350   # Node + pi
 MIN_FREE_MB_MCP=600    # + uv、托管 Python、mcp-proxy-for-aws-cli
@@ -40,6 +41,8 @@ usage() {
   --region REGION     固定 Bedrock 源区域（默认: 自动探测，优先 CloudShell 当前区域）
   --no-probe          不探测区域，pi 直接使用 AWS_REGION
   --model ID          默认模型（默认: ${PI_BEDROCK_MODEL}）
+  --fallback-models L 备用模型链，逗号分隔（默认: ${PI_BEDROCK_FALLBACK_MODELS:-无}；none 表示不降级）
+                        安装时主模型在所有候选区域都不可用则依次探测；运行时限流 / 模型不可用时依次切换
   --thinking LEVEL    默认思考等级 off|minimal|low|medium|high|xhigh|max（默认: ${PI_BEDROCK_THINKING}）
   --pi-version VER    pi 版本（默认: ${PI_VERSION}，可设为 latest）
   --node MODE         auto|private|system（默认: ${PI_BEDROCK_NODE_MODE}；auto 复用 PATH 中 >= ${PI_MIN_NODE} 的 Node.js）
@@ -59,30 +62,59 @@ usage() {
 EOF
 }
 
+# 显式给出的选项（规范化：同一选项只保留最后一次的值），安装成功后写入 install-args 供 pi-bedrock-update 复用
+REMEMBER_KEYS=()
+REMEMBER_VALS=()
+_remember() {
+  local key="$1" val="${2-}" i
+  for i in ${REMEMBER_KEYS[@]+"${!REMEMBER_KEYS[@]}"}; do
+    if [ "${REMEMBER_KEYS[$i]}" = "$key" ]; then REMEMBER_VALS[i]="$val"; return 0; fi
+  done
+  REMEMBER_KEYS+=("$key")
+  REMEMBER_VALS+=("$val")
+}
+
 parse_args() {
   while [ $# -gt 0 ]; do
     case "$1" in
-      --region) OPT_REGION="${2:?--region 需要参数}"; shift 2 ;;
-      --no-probe) OPT_PROBE=0; shift ;;
-      --model) PI_BEDROCK_MODEL="${2:?--model 需要参数}"; shift 2 ;;
-      --thinking) PI_BEDROCK_THINKING="${2:?--thinking 需要参数}"; shift 2 ;;
-      --pi-version) PI_VERSION="${2:?--pi-version 需要参数}"; shift 2 ;;
-      --node) PI_BEDROCK_NODE_MODE="${2:?--node 需要参数}"; shift 2 ;;
-      --python) PI_MCP_PYTHON_MODE="${2:?--python 需要参数}"; shift 2 ;;
-      --no-bashrc) OPT_BASHRC=0; shift ;;
-      --no-mcp) OPT_MCP=0; shift ;;
-      --skills) PI_BEDROCK_SKILLS="${2:?--skills 需要参数}"; shift 2 ;;
-      --no-skills) PI_BEDROCK_SKILLS=none; shift ;;
-      --all-models) OPT_FILTER_MODELS=0; shift ;;
+      --region) OPT_REGION="${2:?--region 需要参数}"; _remember "$1" "$2"; shift 2 ;;
+      --no-probe) OPT_PROBE=0; _remember "$1"; shift ;;
+      --model) PI_BEDROCK_MODEL="${2:?--model 需要参数}"; _remember "$1" "$2"; shift 2 ;;
+      --fallback-models) PI_BEDROCK_FALLBACK_MODELS="${2?--fallback-models 需要参数}"; _remember "$1" "${2:-none}"; shift 2 ;;
+      --thinking) PI_BEDROCK_THINKING="${2:?--thinking 需要参数}"; _remember "$1" "$2"; shift 2 ;;
+      --pi-version) PI_VERSION="${2:?--pi-version 需要参数}"; _remember "$1" "$2"; shift 2 ;;
+      --node) PI_BEDROCK_NODE_MODE="${2:?--node 需要参数}"; _remember "$1" "$2"; shift 2 ;;
+      --python) PI_MCP_PYTHON_MODE="${2:?--python 需要参数}"; _remember "$1" "$2"; shift 2 ;;
+      --no-bashrc) OPT_BASHRC=0; _remember "$1"; shift ;;
+      --no-mcp) OPT_MCP=0; _remember "$1"; shift ;;
+      --skills) PI_BEDROCK_SKILLS="${2:?--skills 需要参数}"; _remember --skills "$2"; shift 2 ;;
+      --no-skills) PI_BEDROCK_SKILLS=none; _remember --skills none; shift ;;
+      --all-models) OPT_FILTER_MODELS=0; _remember "$1"; shift ;;
       -h | --help) usage; exit 0 ;;
       *) usage >&2; die "未知参数: $1" ;;
     esac
   done
 }
 
+# install-args：每行一个参数（选项与值各占一行），原子写入；只在安装成功写入配置时调用
+write_install_args() {
+  local file="$PI_BEDROCK_HOME/install-args" i
+  {
+    printf '# 由 pi-cli-bedrock 安装器生成：上次安装显式使用的选项（每行一个参数），pi-bedrock-update 会复用\n'
+    for i in ${REMEMBER_KEYS[@]+"${!REMEMBER_KEYS[@]}"}; do
+      printf '%s\n' "${REMEMBER_KEYS[$i]}"
+      [ -n "${REMEMBER_VALS[$i]}" ] && printf '%s\n' "${REMEMBER_VALS[$i]}"
+    done
+  } >"$file.tmp"
+  chmod 0600 "$file.tmp"
+  mv -f "$file.tmp" "$file"
+}
+
 validate_inputs() {
   [ -z "$OPT_REGION" ] || is_valid_region "$OPT_REGION" || die "非法区域: $OPT_REGION"
   is_valid_model_id "$PI_BEDROCK_MODEL" || die "非法模型 ID: $PI_BEDROCK_MODEL"
+  [ "$PI_BEDROCK_FALLBACK_MODELS" = none ] && PI_BEDROCK_FALLBACK_MODELS=""
+  is_valid_model_list "$PI_BEDROCK_FALLBACK_MODELS" || die "非法的 --fallback-models: ${PI_BEDROCK_FALLBACK_MODELS}（逗号分隔的模型 ID）"
   is_valid_thinking "$PI_BEDROCK_THINKING" || die "非法思考等级: $PI_BEDROCK_THINKING"
   is_valid_pi_version "$PI_VERSION" || die "非法 pi 版本: $PI_VERSION"
   is_valid_skills_profile "$PI_BEDROCK_SKILLS" || die "非法的 --skills: ${PI_BEDROCK_SKILLS}（可选 core|full|none）"
@@ -137,35 +169,73 @@ detect_default_region() {
   fi
 }
 
-# 输出需要固定的 Bedrock 区域（空串表示跟随 AWS_REGION）
-resolve_bedrock_region() {
-  local current="${AWS_REGION:-${AWS_DEFAULT_REGION:-${PI_DEFAULT_AWS_REGION:-}}}" chosen rc=0
+# 输出「模型<TAB>需要固定的 Bedrock 区域」（区域为空表示跟随 AWS_REGION；主模型不可用时按备用模型链降级）
+# 源码提交：pi-bedrock-update 传入的 PI_BEDROCK_SRC_REV 优先；否则读取源码目录的 git HEAD
+# （只读查询；禁用全局 / 系统 git 配置）。不是 git 仓库时为空
+source_revision() {
+  local rev="${PI_BEDROCK_SRC_REV:-}"
+  if [ -z "$rev" ] && [ -e "$SCRIPT_DIR/.git" ] && command -v git >/dev/null 2>&1; then
+    rev="$(GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1 git -C "$SCRIPT_DIR" rev-parse HEAD 2>/dev/null || true)"
+  fi
+  if [[ "$rev" =~ ^[0-9a-f]{40}$ ]]; then printf '%s' "$rev"; fi
+  return 0
+}
+
+# 上次安装固定的 Bedrock 源区域（env 文件）：本次探测无结论（凭证 / 权限 / 全部失败）时沿用，避免更新后丢失
+previous_bedrock_region() {
+  local v
+  v="$(sed -n 's/^PI_BEDROCK_REGION=//p' "$PI_BEDROCK_HOME/env" 2>/dev/null | head -n1)"
+  if is_valid_region "$v"; then printf '%s' "$v"; fi
+  return 0
+}
+
+previous_region_or_empty() {
+  local prev
+  prev="$(previous_bedrock_region)"
+  [ -n "$prev" ] && log_warn "沿用上次安装固定的 Bedrock 源区域 $prev"
+  printf '%s' "$prev"
+}
+
+resolve_bedrock_target() {
+  local current="${AWS_REGION:-${AWS_DEFAULT_REGION:-${PI_DEFAULT_AWS_REGION:-}}}" target model chosen rc=0
   if [ -n "$OPT_REGION" ]; then
-    printf '%s' "$OPT_REGION"
+    printf '%s\t%s' "$PI_BEDROCK_MODEL" "$OPT_REGION"
     return 0
   fi
   if [ "$OPT_PROBE" = 0 ]; then
     log_info "跳过区域探测，pi 将使用 AWS_REGION=${current:-未设置}"
+    printf '%s\t' "$PI_BEDROCK_MODEL"
     return 0
   fi
   if ! command -v aws >/dev/null 2>&1; then
     log_warn "未找到 aws CLI，跳过区域探测"
+    printf '%s\t' "$PI_BEDROCK_MODEL"
     return 0
   fi
   log_info "探测 Bedrock 源区域（模型 ${PI_BEDROCK_MODEL}，每次探测为一次 maxTokens=16 的极小调用）"
-  chosen="$(select_bedrock_region "$PI_BEDROCK_MODEL" "${current:-us-east-1}")" || rc=$?
+  target="$(select_bedrock_target "$PI_BEDROCK_MODEL" "$PI_BEDROCK_FALLBACK_MODELS" "${current:-us-east-1}")" || rc=$?
   case "$rc" in
     0)
+      model="${target%%$'\t'*}" chosen="${target#*$'\t'}"
+      [ "$model" = "$PI_BEDROCK_MODEL" ] ||
+        log_warn "主模型 $PI_BEDROCK_MODEL 在所有候选区域均不可用，默认模型改为备用模型 ${model}（开通 / 提额后重新运行 install.sh 即可恢复）"
       if [ "$chosen" = "$current" ]; then
-        log_info "当前区域 $current 可直接调用 $PI_BEDROCK_MODEL"
+        log_info "当前区域 $current 可直接调用 $model"
+        chosen=""
       else
-        log_warn "当前区域 ${current:-未设置} 无法调用 ${PI_BEDROCK_MODEL}（多为 TPM 配额为 0），已将 pi 的 Bedrock 源区域固定为 $chosen"
+        log_warn "当前区域 ${current:-未设置} 无法调用 ${model}（多为 TPM 配额为 0），已将 pi 的 Bedrock 源区域固定为 $chosen"
         log_warn "global.* 推理配置文件本身会跨全球商业区域路由，源区域只决定配额与 CloudWatch 指标归属"
-        printf '%s' "$chosen"
       fi
+      printf '%s\t%s' "$model" "$chosen"
       ;;
-    3) log_warn "凭证或 IAM 权限不足，无法调用 Bedrock。安装将继续，请修复权限后运行 pi-bedrock-doctor" ;;
-    *) log_warn "所有候选区域均无法调用 ${PI_BEDROCK_MODEL}（配额为 0 或模型未开放）。安装将继续，请在 Service Quotas 申请提额后运行 pi-bedrock-doctor" ;;
+    3)
+      log_warn "凭证或 IAM 权限不足，无法调用 Bedrock。安装将继续，请修复权限后运行 pi-bedrock-doctor"
+      printf '%s\t%s' "$PI_BEDROCK_MODEL" "$(previous_region_or_empty)"
+      ;;
+    *)
+      log_warn "所有候选区域均无法调用 ${PI_BEDROCK_MODEL}${PI_BEDROCK_FALLBACK_MODELS:+ 及备用模型}（配额为 0 或模型未开放）。安装将继续，请在 Service Quotas 申请提额后运行 pi-bedrock-doctor"
+      printf '%s\t%s' "$PI_BEDROCK_MODEL" "$(previous_region_or_empty)"
+      ;;
   esac
 }
 
@@ -188,23 +258,24 @@ mark_install_home() {
 _writable() { [ -e "$1" ] && chmod -R u+w "$1" 2>/dev/null; return 0; }
 _readonly() { chmod -R a-w "$@" 2>/dev/null; return 0; }
 
-# AWS 写操作护栏扩展 → ~/.pi/agent/extensions/aws-ops-guard（pi 自动加载）
-install_guard_extension() {
-  local dest="$PI_CODING_AGENT_DIR/extensions/aws-ops-guard"
+# 扩展 → ~/.pi/agent/extensions/<name>（pi 自动加载）：aws-ops-guard 写操作护栏、ops-assistant 运维体验
+install_extension() {
+  local name="$1" files="$2"
+  local dest="$PI_CODING_AGENT_DIR/extensions/$name"
   local backup="$PI_CODING_AGENT_DIR/.pi-bedrock-backup"
   if [ -d "$dest" ] && [ ! -f "$dest/$INSTALL_MARKER" ]; then
-    # 备份到 extensions/ 之外，避免被 pi 当作扩展加载
+    # 用户自己的同名扩展：备份而不是覆盖
     mkdir -p "$backup"
-    mv -f "$dest" "$backup/aws-ops-guard.$(date +%Y%m%d%H%M%S)"
+    mv -f "$dest" "$backup/$name.$(date +%Y%m%d%H%M%S)"
     log_warn "已将原有 $dest 备份到 $backup/"
   fi
   _writable "$dest"
   rm -rf "$dest"
   mkdir -p "$dest"
   local f
-  for f in $GUARD_FILES; do cp "$SCRIPT_DIR/extensions/aws-ops-guard/$f" "$dest/"; done
+  for f in $files; do cp "$SCRIPT_DIR/extensions/$name/$f" "$dest/"; done
   printf 'pi-cli-bedrock\n' >"$dest/$INSTALL_MARKER"
-  chmod 0444 "$dest"/*.ts "$dest"/*.mjs "$dest"/*.mts "$dest/$INSTALL_MARKER"
+  chmod 0444 "$dest"/* "$dest/$INSTALL_MARKER"
   chmod 0555 "$dest"
 }
 
@@ -213,7 +284,7 @@ install_windows_shims() {
   is_windows || return 0
   local bash_exe f
   bash_exe="$(git_bash_path)" || die "未找到 Git Bash（bash.exe）"
-  for f in pi pi-bedrock-doctor pi-bedrock-login; do
+  for f in pi pi-bedrock-doctor pi-bedrock-login pi-bedrock-update; do
     _writable "$PI_BIN_DIR/$f.cmd"
     printf '@echo off\r\nrem pi-cli-bedrock: %s\r\n"%s" "%s" %%*\r\nexit /b %%ERRORLEVEL%%\r\n' \
       "$f" "$bash_exe" "$(native_path "$PI_BIN_DIR/$f")" >"$PI_BIN_DIR/$f.cmd.tmp"
@@ -231,9 +302,10 @@ install_runtime_files() {
   cp -f "$SCRIPT_DIR/uninstall.sh" "$PI_BEDROCK_HOME/uninstall.sh"
   if is_windows; then _writable "$PI_BEDROCK_HOME/uninstall.ps1"; cp -f "$SCRIPT_DIR/uninstall.ps1" "$PI_BEDROCK_HOME/uninstall.ps1"; fi
   _install_script "$SCRIPT_DIR/bin/aws-mcp-proxy" "$PI_BEDROCK_HOME/bin/aws-mcp-proxy"
-  install_guard_extension
+  install_extension aws-ops-guard "$GUARD_FILES"
+  install_extension ops-assistant "$ASSISTANT_FILES"
   local f
-  for f in pi pi-bedrock-doctor pi-bedrock-login; do
+  for f in pi pi-bedrock-doctor pi-bedrock-login pi-bedrock-update; do
     _writable "$PI_BIN_DIR/$f"
     if [ -e "$PI_BIN_DIR/$f" ] && ! grep -q 'pi-cli-bedrock' "$PI_BIN_DIR/$f" 2>/dev/null; then
       mv -f "$PI_BIN_DIR/$f" "$PI_BIN_DIR/$f.pre-pi-bedrock"
@@ -242,7 +314,7 @@ install_runtime_files() {
     _install_script "$SCRIPT_DIR/bin/$f" "$PI_BIN_DIR/$f"
   done
   install_windows_shims
-  chmod 0555 "$PI_BEDROCK_HOME/uninstall.sh" "$PI_BIN_DIR/pi" "$PI_BIN_DIR/pi-bedrock-doctor" "$PI_BIN_DIR/pi-bedrock-login" "$PI_BEDROCK_HOME/bin/aws-mcp-proxy"
+  chmod 0555 "$PI_BEDROCK_HOME/uninstall.sh" "$PI_BIN_DIR/pi" "$PI_BIN_DIR/pi-bedrock-doctor" "$PI_BIN_DIR/pi-bedrock-login" "$PI_BIN_DIR/pi-bedrock-update" "$PI_BEDROCK_HOME/bin/aws-mcp-proxy"
   _readonly "$PI_BEDROCK_HOME/lib" "$PI_BEDROCK_HOME/bin"
 }
 
@@ -250,6 +322,7 @@ write_configuration() {
   local region="$1"
   local -a entries=(
     "PI_BEDROCK_MODEL=$PI_BEDROCK_MODEL"
+    "PI_BEDROCK_FALLBACK_MODELS=$PI_BEDROCK_FALLBACK_MODELS"
     "PI_BEDROCK_NODE_BIN=$PI_BEDROCK_NODE_BIN"
     "PI_BEDROCK_PI_BIN=$PI_BEDROCK_PI_BIN"
     "PI_BIN_DIR=$PI_BIN_DIR"
@@ -260,7 +333,12 @@ write_configuration() {
   [ -n "${PI_GUARD_RUNTIME_ROOTS:-}" ] && entries+=("PI_GUARD_RUNTIME_ROOTS=$PI_GUARD_RUNTIME_ROOTS")
   [ -n "${PI_DEFAULT_AWS_REGION:-}" ] && entries+=("PI_DEFAULT_AWS_REGION=$PI_DEFAULT_AWS_REGION")
   [ -n "${PI_AWS_PROFILE:-}" ] && entries+=("PI_AWS_PROFILE=$PI_AWS_PROFILE")
+  # 安装的源码提交（pi-bedrock-update --check 用于比较）：由 pi-bedrock-update 传入，或从源码目录的 git 读取
+  local rev
+  rev="$(source_revision)"
+  [ -n "$rev" ] && entries+=("PI_BEDROCK_SRC_REV=$rev")
   write_env_file "$PI_BEDROCK_HOME/env" "${entries[@]}"
+  write_install_args
   chmod 0400 "$PI_BEDROCK_HOME/env"
   local npm="$PI_BEDROCK_NODE_BIN/npm"
   local -a win_opts=()
@@ -316,16 +394,19 @@ print_summary() {
 $(printf '%s' "${_C_GRN}")安装完成$(printf '%s' "${_C_OFF}")
   pi            $PI_BIN_DIR/pi  (pi $PI_VERSION)
   默认模型      $PI_BEDROCK_PROVIDER / $PI_BEDROCK_MODEL
+  备用模型      ${PI_BEDROCK_FALLBACK_MODELS:-无}（限流 / 不可用时自动切换）
   Bedrock 区域  ${region:-跟随当前 AWS 区域（${ops_region}）}
   AWS MCP       $([ "$OPT_MCP" = 1 ] && echo "aws-mcp（默认运维区域 = 当前 AWS 区域 ${ops_region}）" || echo "未安装")
   运维 skills   $(if [ "$PI_BEDROCK_SKILLS" != none ]; then printf '%s（%s，%s 个）' "$(skills_dir)" "$PI_BEDROCK_SKILLS" "$(find "$(skills_dir)" -name SKILL.md 2>/dev/null | wc -l | tr -d ' ')"; else echo "未安装"; fi)
   写操作护栏    aws-ops-guard（写操作逐次人工确认；/aws-guard 查看或切换模式）
+  运维命令      /cost /alarms /investigate /security-check /report（报告保存到 ~/pi-reports/）
   配置          $PI_BEDROCK_HOME/env, $PI_CODING_AGENT_DIR/{settings,mcp}.json
 
 下一步:
   $activate
   pi-bedrock-doctor         # 端到端自检
   pi-bedrock-login          # 凭证过期时重新登录（--reconfigure 重新选择方式）
+  pi-bedrock-update         # 更新本工具与 pi（沿用本次安装的选项；--check 只检查）
   pi                        # 开始使用
   卸载: $(if is_windows; then printf 'powershell -ExecutionPolicy Bypass -File %s/uninstall.ps1' "$PI_BEDROCK_HOME"; else printf 'bash %s/uninstall.sh' "$PI_BEDROCK_HOME"; fi)
 EOF
@@ -351,7 +432,7 @@ main() {
   trap bg_cleanup EXIT
   PI_GUARD_RUNTIME_ROOTS=""
   PI_AWS_MCP_PROXY_BIN=""
-  bg_start region resolve_bedrock_region
+  bg_start region resolve_bedrock_target
   if [ "$OPT_MCP" = 1 ]; then
     PI_AWS_MCP_PROXY_BIN="$(mcp_proxy_bin)"
     bg_start mcp install_mcp_stack
@@ -359,9 +440,14 @@ main() {
   log_info "后台并行：Bedrock 区域探测$([ "$OPT_MCP" = 1 ] && printf '、AWS MCP 代理安装')（完成后显示日志）"
   ensure_node
   install_pi
-  local region
+  local region target
   bg_wait region "等待后台任务：Bedrock 区域探测…" || die "Bedrock 区域探测失败（见上方输出）"
-  region="$(bg_output region)"
+  target="$(bg_output region)"
+  # 「模型<TAB>区域」：主模型不可用时探测结果可能是备用模型
+  PI_BEDROCK_MODEL="${target%%$'\t'*}"
+  region="${target#*$'\t'}"
+  is_valid_model_id "$PI_BEDROCK_MODEL" || die "区域探测返回了非法模型 ID: $PI_BEDROCK_MODEL"
+  [ -z "$region" ] || is_valid_region "$region" || die "区域探测返回了非法区域: $region"
   PI_ENABLED_MODELS_JSON=""
   if [ "$OPT_FILTER_MODELS" = 1 ]; then
     configure_model_list "${region:-${AWS_REGION:-${AWS_DEFAULT_REGION:-${PI_DEFAULT_AWS_REGION:-us-east-1}}}}" "$SCRIPT_DIR/lib"
@@ -373,4 +459,5 @@ main() {
   print_summary "$region"
 }
 
-main "$@"
+# 被 source 时（测试）只加载函数，不执行安装
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then main "$@"; fi

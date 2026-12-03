@@ -7,7 +7,7 @@
 # 已验证版本的 tarball 完整性（与 `npm view <pkg>@<ver> dist.integrity` 一致）
 _pi_integrity() {
   case "$PI_PACKAGE@$PI_VERSION" in
-    @earendil-works/pi-coding-agent@1.5.2) printf 'sha512-mUWI04rqF1Vd/m1q+Ps1XeWsTXEVvRUnsmRa83I3Dzua0Tx5bYS93imeqtIfrXf7PkkaR6ERz+AuQhIJlom5yA==' ;;
+    @earendil-works/pi-coding-agent@1.7.0) printf 'sha512-opRelA1oqV/o+cByICMYU87oiHuICeCkghHMqsZsDwDz9F6qo8HFhoH4J/wZkr6tBeFor7ryOSwEmpZsusYrbA==' ;;
     *) printf '%s' "${PI_PACKAGE_INTEGRITY:-}" ;;
   esac
 }

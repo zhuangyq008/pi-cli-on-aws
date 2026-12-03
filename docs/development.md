@@ -40,15 +40,29 @@ bin/pi-bedrock-doctor           自检
 extensions/aws-ops-guard/       写操作护栏（pi 扩展）：index.ts 入口；policy.ts 执行策略；
                                 shell.ts bash 评估；strict.ts 自动带凭证白名单；awscli.ts CLI 解析；
                                 script.ts run_script 分析；ops.ts 操作分类；paths.ts 受保护路径
+extensions/ops-assistant/       运维体验（pi 扩展）：index.ts 入口；status.ts 状态栏；identity.ts 账号查询（进程内 SigV4）；
+                                fallback.ts 模型降级；commands.ts 运维命令与 /report；credentials.ts 凭证过期提示
 lib/mcp-proxy-requirements.txt  MCP proxy 依赖哈希锁
 templates/ops-rules.md          中文运维规则
 install.ps1 / uninstall.ps1     Windows 入口（Git for Windows / AWS CLI 引导，PATH 与 .cmd shim）
 lib/credentials.sh              本地 AWS 凭证检测与引导
 bin/pi-bedrock-login            重新登录 / 重新选择凭证方式
-tests/                          bats、护栏单元测试、CloudShell / macOS 端到端模拟
+bin/pi-bedrock-update           更新：下载 GitHub 最新提交的归档（不用本地克隆），按保存的选项（install-args）运行新版本 install.sh
+scripts/bump-pi.sh              维护者脚本：升级固定的 pi 版本与完整性哈希
+tests/                          bats、护栏 / ops-assistant 单元测试、CloudShell / macOS 端到端模拟
+tests/e2e/rpc-ux.mjs            RPC 驱动 pi 验证状态栏、确认框选项、拒绝意见、运维命令、模型降级（RPC_SELECT / RPC_INPUT / RPC_ARGS / RPC_FOLLOWUP）
 tests/windows/                  Windows 真机端到端（EC2 + SSM）
 tests/bench/                    MCP vs CLI benchmark（RPC 驱动 pi，采集 token / 耗时）
 ```
+
+## 升级 pi 版本
+
+```bash
+bash scripts/bump-pi.sh 1.8.0     # 读取 npm integrity 并下载 tarball 交叉校验，更新 lib/common.sh、lib/pi.sh 与文档中的版本，运行 npm test / lint
+npm run test:e2e                  # CloudShell 模拟端到端（必做：含旧版 pi → 新版的 pi-bedrock-update 升级路径）
+```
+
+升级前审阅上游 `CHANGELOG.md` 中的 Breaking Changes，重点是扩展 API（`tool_call` / `tool_result`、`ctx.ui.*`、`pi.events`、`setModel`、`agent_settled`）、Bedrock provider、`settings.json` 键（`shellCommandPrefix`、`enabledModels`、`selfUpdateCommand`）与 RPC 协议（e2e 依赖）。用户通过 `pi-bedrock-update` 获得新版本。
 
 ## 升级内置 skills
 

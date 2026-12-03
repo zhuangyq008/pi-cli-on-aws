@@ -68,3 +68,20 @@ teardown() { teardown_sandbox; }
   AWS_EXECUTION_ENV=CloudShell is_cloudshell
   ! AWS_EXECUTION_ENV=EC2 is_cloudshell
 }
+
+@test "is_valid_model_list: 逗号分隔的模型 ID，可为空，拒绝空项与注入" {
+  is_valid_model_list ""
+  is_valid_model_list global.anthropic.claude-sonnet-5-5
+  is_valid_model_list global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1
+  ! is_valid_model_list "a.b.c,,d.e.f"
+  ! is_valid_model_list ",a.b.c"
+  ! is_valid_model_list "a.b.c,"
+  ! is_valid_model_list "a.b.c,x;id"
+  ! is_valid_model_list "a.b.c y.z.w"
+  ! is_valid_model_list "a.b.c,*"
+}
+
+@test "默认模型为 Claude Sonnet 5，备用链为 Sonnet 5.5 → Kimi K3.1" {
+  [ "$PI_BEDROCK_MODEL" = global.anthropic.claude-sonnet-5 ]
+  [ "$PI_BEDROCK_FALLBACK_MODELS" = global.anthropic.claude-sonnet-5-5,global.moonshotai.kimi-k3.1 ]
+}

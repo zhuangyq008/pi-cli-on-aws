@@ -7,7 +7,12 @@
 | 现象 | 原因与处理 |
 |---|---|
 | `ThrottlingException: Too many tokens` | 源区域 TPM 配额为 0：重新运行 `install.sh` 自动选区，或 `--region <有配额的区域>`，或申请提额 |
-| `AccessDeniedException`（Bedrock） | 缺少 `bedrock:InvokeModel*` 权限，或第三方模型未订阅 |
+| `AccessDeniedException`（Bedrock） | 缺少 `bedrock:InvokeModel*` 权限；首次使用 Anthropic 模型需在 Bedrock 控制台提交使用场景表单；第三方模型未订阅 |
+| 提示"已自动切换到 … 并继续" | 主模型限流或不可用，ops-assistant 已切换到备用模型（本会话保持）。`/model` 可切回；长期限流请为主模型申请 TPM 提额，备用模型可用性见 `pi-bedrock-doctor` |
+| 提示"备用模型均不可用" | 链中所有模型在当前 Bedrock 源区域都被限流或未开通：稍后重试、申请提额，或重新运行 `install.sh` 重新选择源区域 / 模型 |
+| 状态栏账号显示"未知" | 查询 `sts:GetCallerIdentity` 失败（凭证过期、网络不通），或设置了 `HTTPS_PROXY` / `AWS_CA_BUNDLE` / 自定义 endpoint（此时跳过查询）；不影响其他功能 |
+| 提示"AWS 凭证已过期或无效" | CloudShell：刷新浏览器页面后重启 pi；本地：在另一个终端运行 `pi-bedrock-login`，然后让 pi 重试 |
+| `/report` 找不到报告 | 报告保存在 `~/pi-reports/`（文件名含时间与主题）；CloudShell 用右上角 Actions → Download file 输入完整路径下载 |
 | doctor 提示"未使用 amazon-bedrock" | pi 未检测到 AWS 凭证环境变量而回退到其他 provider。CloudShell 会自动提供 `AWS_CONTAINER_CREDENTIALS_FULL_URI`；在其他环境请设置 `AWS_PROFILE` 或访问密钥 |
 | `aws-mcp` 连接失败 | 运行 `pi mcp list` 查看错误；确认凭证有效、时钟准确（SigV4 要求误差 < 5 分钟） |
 | `pi -p` 在脚本中卡住 | stdin 不是终端时 pi 会读取 stdin，请加 `</dev/null` |
